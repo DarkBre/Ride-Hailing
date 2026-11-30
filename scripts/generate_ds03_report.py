@@ -1336,11 +1336,6 @@ def polish_and_export_all(docx_path, transparent_border_path):
         wdoc.SaveAs(pdf_path, FileFormat=17) # 17 = wdFormatPDF
         print(f"Exported PDF to {pdf_path}")
 
-        # Also save as doc/DS03_report.pdf
-        mirror_pdf = os.path.abspath("doc/DS03_report.pdf")
-        wdoc.SaveAs(mirror_pdf, FileFormat=17)
-        print(f"Exported mirror PDF to {mirror_pdf}")
-
         wdoc.Close()
     finally:
         word.Quit()

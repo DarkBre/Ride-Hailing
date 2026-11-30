@@ -93,6 +93,13 @@ function resolveUpstreamRoute(pathname) {
         internalProjection: true,
       };
     }
+    if (route === '/drivers/snapshot') {
+      return {
+        target: config.SERVICES.driver,
+        upstreamPath: '/drivers/snapshot',
+        internalProjection: true,
+      };
+    }
     return { target: config.SERVICES.driver, upstreamPath: route };
   }
 
@@ -163,6 +170,22 @@ function createGatewayServer() {
 
     if (pathname === '/ready') {
       return sendJson(res, 200, { ready: true }, null, corrId);
+    }
+
+    // Aggregate read-only health check across all microservices (avoids browser CORS issues on service ports)
+    if (pathname === '/api/v1/system/health' && method === 'GET') {
+      const probe = async (baseUrl) => {
+        try {
+          const r = await fetch(new URL('/health', baseUrl), { signal: AbortSignal.timeout(1500) });
+          return r.ok;
+        } catch (_) {
+          return false;
+        }
+      };
+      const entries = Object.entries(config.SERVICES);
+      const results = await Promise.all(entries.map(async ([k, url]) => [k, await probe(url)]));
+      const statusMap = { gateway: true, ...Object.fromEntries(results) };
+      return sendJson(res, 200, statusMap, null, corrId);
     }
 
     // SSE Stream for Web Simulation Dashboard
@@ -287,16 +310,18 @@ function createGatewayServer() {
         timeout: config.REQUEST_TIMEOUT_MS,
       },
       (upstreamRes) => {
-        // Broadcast trace event to Web Dashboard
-        broadcastSimulationEvent({
-          type: 'HTTP_TRACE',
-          service: targetUrl.hostname,
-          method,
-          path: upstreamPath,
-          statusCode: upstreamRes.statusCode,
-          correlation_id: corrId,
-          timestamp: new Date().toISOString(),
-        });
+        // Broadcast trace event to Web Dashboard (skip high-frequency read-only snapshot polling)
+        if (upstreamPath !== '/drivers/snapshot') {
+          broadcastSimulationEvent({
+            type: 'HTTP_TRACE',
+            service: targetUrl.hostname,
+            method,
+            path: upstreamPath,
+            statusCode: upstreamRes.statusCode,
+            correlation_id: corrId,
+            timestamp: new Date().toISOString(),
+          });
+        }
 
         // Set response headers
         res.setHeader('Access-Control-Allow-Origin', config.CORS_ORIGIN);

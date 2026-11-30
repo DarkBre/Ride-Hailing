@@ -155,6 +155,24 @@ export function driverServer(pool: Pool, settings: Settings) {
           return send(200, result);
         }
       }
+      if (req.method === 'GET' && url.pathname === '/drivers/snapshot') {
+        const key = req.headers['x-internal-key'];
+        if (typeof key !== 'string' || !equal(key, settings.internalKey)) {
+          throw new HttpError(401, 'UNAUTHORIZED', 'Yêu cầu xác thực service');
+        }
+        const { rows } = await pool.query(`
+          SELECT d.id, d.user_id, d.name, d.vehicle_plate, d.vehicle_model,
+                 d.status, d.version, d.latitude, d.longitude,
+                 d.location_updated_at, d.updated_at,
+                 r.state AS reservation_state,
+                 r.trip_id AS active_trip_id,
+                 r.expires_at AS reservation_expires_at
+          FROM drivers d
+          LEFT JOIN driver_reservations r
+            ON r.driver_id = d.id AND r.state IN ('HELD', 'CONFIRMED')
+          ORDER BY d.updated_at DESC NULLS LAST, d.id`);
+        return send(200, rows);
+      }
       if (req.method === 'GET' && url.pathname === '/drivers/nearby') {
         const key = req.headers['x-internal-key'];
         if (typeof key !== 'string' || !equal(key, settings.internalKey)) {

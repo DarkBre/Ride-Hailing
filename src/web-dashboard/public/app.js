@@ -21,6 +21,11 @@ const state = {
   readNotifIds: new Set(),
   sseSource: null,
   pollingInterval: null,
+  wallet: { balance: 0, held_balance: 0 },
+  lastPaymentStatus: 'READY', // READY | HOLD | CAPTURED | REFUNDED | HOLD_FAILED
+  lastCorrelationId: '',
+  driversSnapshot: [],
+  liveDistInterval: null,
 };
 
 // Maps & Markers
@@ -84,13 +89,8 @@ function logDiagnostic(scope, message, correlationId = '') {
   entry.className = `log-entry log-${scope} p-2 rounded-lg bg-[#121316] border border-white/[0.04] text-[11px]`;
   entry.dataset.corr = correlationId;
 
-  // Format message: replace cryptic UUIDs with clear human labels
-  let readableMsg = typeof message === 'string' ? message : JSON.stringify(message);
-  readableMsg = readableMsg
-    .replace(/6919a339-7055-4836-b49a-fd681ea8e604/gi, 'Tài xế Nguyễn Văn Tài (29A-888.88)')
-    .replace(/1e6d0ff6-1aac-40da-8047-a6b12e6e3022/gi, 'Tài xế Nguyễn Văn Tài')
-    .replace(/"driver_id"\s*:\s*"[^"]+"/gi, '"driver": "Nguyễn Văn Tài (29A-888.88)"')
-    .replace(/"passenger_id"\s*:\s*"[^"]+"/gi, `"passenger": "${state.user?.name || 'Hành khách (Bạn)'}"`);
+  // Format message safely
+  const readableMsg = typeof message === 'string' ? message : JSON.stringify(message);
 
   // Service badge color
   const scopeColors = {
@@ -367,9 +367,30 @@ function handleIncomingSSEEvent(data) {
     }
   }
 
-  // If wallet event occurred
-  if (data.type === 'WALLET_UPDATE' || data.event_type === 'payment.event.held') {
+  // Track real-time payment & saga events for Live Distribution
+  const evType = String(data.event_type || data.type || '').toLowerCase();
+  if (data.correlation_id) state.lastCorrelationId = data.correlation_id;
+  if (evType.includes('hold_failed')) {
+    state.lastPaymentStatus = 'HOLD_FAILED';
     fetchWalletBalance();
+    refreshLiveDistribution();
+  } else if (evType.includes('hold_success') || evType.includes('held')) {
+    state.lastPaymentStatus = 'HOLD';
+    fetchWalletBalance();
+    refreshLiveDistribution();
+  } else if (evType.includes('captured') || evType.includes('capture')) {
+    state.lastPaymentStatus = 'CAPTURED';
+    fetchWalletBalance();
+    refreshLiveDistribution();
+  } else if (evType.includes('refund')) {
+    state.lastPaymentStatus = 'REFUNDED';
+    fetchWalletBalance();
+    refreshLiveDistribution();
+  } else if (data.type === 'WALLET_UPDATE') {
+    fetchWalletBalance();
+    refreshLiveDistribution();
+  } else if (data.type === 'HTTP_TRACE' && (String(data.path || '').includes('/trips') || String(data.path || '').includes('/drivers'))) {
+    refreshLiveDistribution();
   }
 }
 
@@ -875,9 +896,12 @@ async function handleCreateTrip() {
 
   if (res.ok && res.data?.id) {
     state.activeTrip = res.data;
+    state.lastCorrelationId = res.corrId || '';
+    state.lastPaymentStatus = 'PENDING_HOLD';
     showToast('Đã gửi yêu cầu đặt xe thành công!', 'success');
     showActiveTripUI(res.data);
     startTripPolling(res.data.id);
+    refreshLiveDistribution();
   } else {
     const errorMsg = res.error?.message || 'Không thể tạo cuốc xe, vui lòng kiểm tra số dư ví.';
     showToast(errorMsg, 'error');
@@ -900,6 +924,9 @@ function showActiveTripUI(trip) {
 }
 
 function updateActiveTripStatus(status) {
+  if (state.activeTrip) {
+    state.activeTrip.status = status;
+  }
   const badgeEl = document.getElementById('active-trip-status-badge');
   const driverEl = document.getElementById('active-trip-driver');
   if (badgeEl) badgeEl.textContent = status;
@@ -924,40 +951,49 @@ function updateActiveTripStatus(status) {
     stepRequested?.classList.add('step-active');
     stepMatching?.classList.add('step-active');
     stepPayment?.classList.add('step-active');
+    state.lastPaymentStatus = 'HOLD';
+    fetchWalletBalance();
     if (driverEl) driverEl.textContent = 'Tài xế đang di chuyển đến bạn';
   } else if (status === 'ACCEPTED' || status === 'IN_PROGRESS') {
     stepRequested?.classList.add('step-active');
     stepMatching?.classList.add('step-active');
     stepPayment?.classList.add('step-active');
     stepTrip?.classList.add('step-active');
+    state.lastPaymentStatus = 'HOLD';
     if (driverEl) driverEl.textContent = 'Đang thực hiện chuyến đi';
   } else if (status === 'COMPLETED') {
     [stepRequested, stepMatching, stepPayment, stepTrip].forEach((el) => el?.classList.add('step-active'));
+    state.lastPaymentStatus = 'CAPTURED';
     showToast('Chuyến đi đã hoàn tất! Cảm ơn bạn.', 'success');
     stopTripPolling();
     fetchWalletBalance();
+    refreshLiveDistribution();
     setTimeout(() => {
       document.getElementById('passenger-active-trip-section')?.classList.add('hidden');
       document.getElementById('passenger-booking-section')?.classList.remove('hidden');
       state.activeTrip = null;
-      updateLiveDistributionMetrics();
+      state.lastPaymentStatus = 'READY';
+      refreshLiveDistribution();
     }, 4000);
   } else if (status === 'CANCELLED') {
     badgeEl?.classList.add('bg-red-500/10', 'text-red-400', 'border-red-500/20');
     stepPayment?.classList.add('step-failed');
+    if (state.lastPaymentStatus !== 'HOLD_FAILED') {
+      state.lastPaymentStatus = 'REFUNDED';
+    }
     showToast('Chuyến đi đã bị hủy và hoàn trả tiền ví.', 'info');
     stopTripPolling();
     fetchWalletBalance();
+    refreshLiveDistribution();
     setTimeout(() => {
       document.getElementById('passenger-active-trip-section')?.classList.add('hidden');
       document.getElementById('passenger-booking-section')?.classList.remove('hidden');
       state.activeTrip = null;
-      updateLiveDistributionMetrics();
-    }, 3000);
+      state.lastPaymentStatus = 'READY';
+      refreshLiveDistribution();
+    }, 3500);
   }
-
-  // Update Live Distribution Table synchronously with trip changes
-  updateLiveDistributionMetrics();
+  refreshLiveDistribution();
 }
 
 function startTripPolling(tripId) {
@@ -1015,12 +1051,17 @@ async function fetchWalletBalance() {
   if (res.ok && res.data) {
     const balance = Number(res.data.balance || 0);
     const held = Number(res.data.held_balance || 0);
+    state.wallet = { balance, held_balance: held };
+    if (held > 0 && !['CAPTURED', 'REFUNDED', 'HOLD_FAILED'].includes(state.lastPaymentStatus)) {
+      state.lastPaymentStatus = 'HOLD';
+    }
 
     const balEl = document.getElementById('passenger-wallet-balance');
     const heldEl = document.getElementById('passenger-wallet-held');
 
     if (balEl) balEl.textContent = balance.toLocaleString('vi-VN');
     if (heldEl) heldEl.textContent = held.toLocaleString('vi-VN');
+    renderLiveDistributionState();
   }
 }
 
@@ -1095,6 +1136,7 @@ async function handleToggleDriverStatus() {
   if (res.ok) {
     state.driverStatus = newStatus;
     fetchDriverProfile();
+    refreshLiveDistribution();
     showToast(`Đã chuyển trạng thái làm việc sang ${newStatus}`, 'info');
   } else {
     showToast(res.error?.message || 'Không thể cập nhật trạng thái', 'error');
@@ -1118,6 +1160,7 @@ async function handleUpdateDriverGPS() {
 
   if (res.ok) {
     showToast('Đã cập nhật toạ độ GPS tài xế thành công!', 'success');
+    refreshLiveDistribution();
   } else {
     showToast(res.error?.message || 'Cập nhật toạ độ thất bại', 'error');
   }
@@ -1207,6 +1250,7 @@ async function pollDriverActiveTrip() {
       fetchDriverProfile();
     }
   }
+  renderLiveDistributionState();
 }
 
 async function handleDriverAcceptTrip() {
@@ -1222,6 +1266,7 @@ async function handleDriverAcceptTrip() {
     showToast('Đã nhận chuyến xe! Vui lòng di chuyển đến điểm đón khách.', 'success');
     await pollDriverActiveTrip();
     await fetchDriverProfile();
+    refreshLiveDistribution();
   } else {
     showToast(res.error?.message || 'Không thể tiếp nhận chuyến xe này', 'error');
   }
@@ -1240,6 +1285,7 @@ async function handleDriverStartTrip() {
     showToast('Đã bắt đầu chuyến đi! Chúc bạn lái xe an toàn.', 'success');
     await pollDriverActiveTrip();
     await fetchDriverProfile();
+    refreshLiveDistribution();
   } else {
     showToast(res.error?.message || 'Không thể bắt đầu chuyến đi', 'error');
   }
@@ -1257,11 +1303,13 @@ async function handleDriverCompleteTrip() {
   if (res.ok) {
     showToast('Chúc mừng! Chuyến đi đã hoàn tất thành công.', 'success');
     state.driverActiveTrip = null;
+    state.lastPaymentStatus = 'CAPTURED';
     document.getElementById('driver-no-trip')?.classList.remove('hidden');
     document.getElementById('driver-active-trip')?.classList.add('hidden');
     clearDriverTripRoute();
     await pollDriverActiveTrip();
     await fetchDriverProfile();
+    await refreshLiveDistribution();
   } else {
     showToast(res.error?.message || 'Không thể hoàn tất chuyến đi', 'error');
   }
@@ -1553,179 +1601,6 @@ const POPULAR_LOCATIONS = [
   { name: 'Đảo Phú Quốc, Kiên Giang', lat: 10.2899, lon: 103.9840, desc: 'TP. Phú Quốc, Bãi Trường' },
 ];
 
-// Live Driver Distribution & Passenger Saga Monitor Updater
-async function updateLiveDistributionMetrics() {
-  const availEl = document.getElementById('dist-count-available');
-  const resEl = document.getElementById('dist-count-reserved');
-  const busyEl = document.getElementById('dist-count-busy');
-  const offEl = document.getElementById('dist-count-offline');
-
-  let availableCount = 2; // Default driver pool
-  let reservedCount = 0;
-  let busyCount = 0;
-  let offlineCount = 0;
-
-  try {
-    const lat = state.pickupCoords?.lat || 21.0285;
-    const lon = state.pickupCoords?.lon || 105.8544;
-    const res = await fetch(`http://localhost:8080/drivers/available?lat=${lat}&lon=${lon}&radius_km=50`, {
-      signal: AbortSignal.timeout(3000),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      if (Array.isArray(json.data) && json.data.length > 0) {
-        availableCount = json.data.length;
-      }
-    }
-  } catch (_) {
-    // Keep fallback
-  }
-
-  // Determine active trip status across Passenger & Driver states
-  const trip = state.activeTrip || state.driverActiveTrip;
-  const tripStatus = trip?.status || null;
-
-  // Driver elements
-  const badge1 = document.getElementById('driver-status-badge-1');
-  const badge2 = document.getElementById('driver-status-badge-2');
-  const loc1 = document.getElementById('driver-loc-1');
-  const loc2 = document.getElementById('driver-loc-2');
-
-  // If currently logged in as driver, sync driver state directly
-  if (state.driver?.status) {
-    if (state.driver.status === 'RESERVED') {
-      reservedCount = Math.max(1, reservedCount);
-      availableCount = Math.max(0, availableCount - 1);
-      if (badge1) {
-        badge1.textContent = 'RESERVED';
-        badge1.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30';
-      }
-    } else if (state.driver.status === 'BUSY') {
-      busyCount = Math.max(1, busyCount);
-      availableCount = Math.max(0, availableCount - 1);
-      if (badge1) {
-        badge1.textContent = 'BUSY';
-        badge1.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-sky-500/20 text-sky-400 border border-sky-500/30';
-      }
-    } else if (state.driver.status === 'OFFLINE') {
-      offlineCount = 1;
-      availableCount = Math.max(0, availableCount - 1);
-      if (badge1) {
-        badge1.textContent = 'OFFLINE';
-        badge1.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-white/10 text-[#9ca3af] border border-white/10';
-      }
-    }
-  } else if (tripStatus) {
-    // Passenger has an active trip lifecycle
-    if (tripStatus === 'REQUESTED') {
-      if (badge1) {
-        badge1.textContent = 'MATCHING...';
-        badge1.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 animate-pulse';
-      }
-    } else if (tripStatus === 'DRIVER_ASSIGNED') {
-      reservedCount = 1;
-      availableCount = Math.max(0, availableCount - 1);
-      if (badge1) {
-        badge1.textContent = 'RESERVED';
-        badge1.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30';
-      }
-      if (loc1) loc1.textContent = 'Đang di chuyển đến điểm đón (Hoàn Kiếm)';
-    } else if (['CONFIRMED', 'ACCEPTED', 'IN_PROGRESS'].includes(tripStatus)) {
-      busyCount = 1;
-      availableCount = Math.max(0, availableCount - 1);
-      if (badge1) {
-        badge1.textContent = 'BUSY';
-        badge1.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-sky-500/20 text-sky-400 border border-sky-500/30';
-      }
-      if (loc1) loc1.textContent = 'Đang trên hành trình chở khách';
-    } else {
-      if (badge1) {
-        badge1.textContent = 'AVAILABLE';
-        badge1.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30';
-      }
-      if (loc1) loc1.textContent = 'Hồ Hoàn Kiếm, Hà Nội';
-    }
-  } else {
-    // Default available
-    if (badge1) {
-      badge1.textContent = 'AVAILABLE';
-      badge1.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30';
-    }
-    if (badge2) {
-      badge2.textContent = 'AVAILABLE';
-      badge2.className = 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30';
-    }
-  }
-
-  // Update counter boxes
-  if (availEl) availEl.textContent = availableCount;
-  if (resEl) resEl.textContent = reservedCount;
-  if (busyEl) busyEl.textContent = busyCount;
-  if (offEl) offEl.textContent = offlineCount;
-
-  // Update Passenger & Saga Lifecycle section
-  const emptyState = document.getElementById('dist-trip-empty-state');
-  const activeState = document.getElementById('dist-trip-active-state');
-
-  if (trip && trip.status && trip.status !== 'CANCELLED' && trip.status !== 'COMPLETED') {
-    emptyState?.classList.add('hidden');
-    activeState?.classList.remove('hidden');
-
-    const nameEl = document.getElementById('dist-passenger-name');
-    const walletEl = document.getElementById('dist-passenger-wallet');
-    const statusEl = document.getElementById('dist-trip-status');
-    const fareEl = document.getElementById('dist-trip-fare');
-    const distEl = document.getElementById('dist-trip-distance');
-    const origEl = document.getElementById('dist-trip-origin');
-    const destEl = document.getElementById('dist-trip-destination');
-
-    if (nameEl) nameEl.textContent = state.user?.name || (state.user?.role === 'DRIVER' ? 'Khách hàng đặt xe' : 'Hành khách (Bạn)');
-    if (walletEl) {
-      const balance = state.wallet?.balance !== undefined ? `${Number(state.wallet.balance).toLocaleString('vi-VN')} đ` : 'Đã xác thực ví';
-      walletEl.textContent = `Ví: ${balance}`;
-    }
-    if (statusEl) {
-      statusEl.textContent = trip.status;
-      statusEl.className = trip.status === 'CONFIRMED' || trip.status === 'IN_PROGRESS'
-        ? 'font-bold text-emerald-400 truncate mt-0.5'
-        : 'font-bold text-amber-400 truncate mt-0.5';
-    }
-    const fareVal = trip.estimated_fare || trip.fare || 0;
-    if (fareEl) fareEl.textContent = `Giá: ${Number(fareVal).toLocaleString('vi-VN')} đ`;
-
-    const distance = trip.distance_km || calculateDistance(state.pickupCoords.lat, state.pickupCoords.lon, state.dropoffCoords.lat, state.dropoffCoords.lon);
-    if (distEl) distEl.textContent = `${distance} km (Haversine GPS)`;
-
-    if (origEl) origEl.textContent = trip.origin_address || state.pickupCoords.address || 'Hồ Hoàn Kiếm, Hà Nội';
-    if (destEl) destEl.textContent = trip.destination_address || state.dropoffCoords.address || 'Landmark 72, Nam Từ Liêm, Hà Nội';
-
-    // Saga step indicators highlighting
-    const s1 = document.getElementById('dist-saga-step-1');
-    const s2 = document.getElementById('dist-saga-step-2');
-    const s3 = document.getElementById('dist-saga-step-3');
-
-    if (trip.status === 'REQUESTED') {
-      if (s1) s1.className = 'p-1.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 animate-pulse';
-      if (s2) s2.className = 'p-1.5 rounded bg-[#18191d] border border-white/[0.08] text-[#9ca3af]';
-      if (s3) s3.className = 'p-1.5 rounded bg-[#18191d] border border-white/[0.08] text-[#9ca3af]';
-    } else if (trip.status === 'DRIVER_ASSIGNED') {
-      if (s1) s1.className = 'p-1.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300';
-      if (s2) s2.className = 'p-1.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 animate-pulse';
-      if (s3) s3.className = 'p-1.5 rounded bg-[#18191d] border border-white/[0.08] text-[#9ca3af]';
-    } else if (['CONFIRMED', 'ACCEPTED', 'IN_PROGRESS'].includes(trip.status)) {
-      if (s1) s1.className = 'p-1.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300';
-      if (s2) s2.className = 'p-1.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300';
-      if (s3) s3.className = 'p-1.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300';
-    }
-  } else {
-    emptyState?.classList.remove('hidden');
-    activeState?.classList.add('hidden');
-    if (state.user) {
-      const p = emptyState?.querySelector('p:first-child');
-      if (p) p.textContent = `Hành khách: ${state.user.name || state.user.email} (IDLE)`;
-    }
-  }
-}
 
 // Google Maps Style Controls: Search, Geolocation & Fullscreen
 function setupMapSearchAndControls() {
@@ -1930,28 +1805,6 @@ function setupMapSearchAndControls() {
   });
 }
 
-// Diagnostics Health Probes Poller
-async function pollDiagnosticsHealth() {
-  const checkService = async (url, indicatorId) => {
-    const el = document.getElementById(indicatorId);
-    if (!el) return;
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
-      el.className = res.ok ? 'w-2 h-2 rounded-full bg-emerald-500' : 'w-2 h-2 rounded-full bg-red-500';
-    } catch (_) {
-      el.className = 'w-2 h-2 rounded-full bg-red-500';
-    }
-  };
-
-  await Promise.allSettled([
-    checkService('http://localhost:8080/health', 'gateway-indicator'),
-    checkService('http://localhost:8003/health', 'trip-indicator'),
-    checkService('http://localhost:8002/health', 'driver-indicator'),
-    checkService('http://localhost:8005/health', 'payment-indicator'),
-    checkService('http://localhost:8006/health', 'sse-indicator'),
-    updateLiveDistributionMetrics(),
-  ]);
-}
 
 // Bind DOM Events
 function bindEvents() {
@@ -2044,75 +1897,6 @@ function bindEvents() {
     saveReadNotifs();
     renderNotifications();
     showToast('Đã đánh dấu tất cả thông báo là đã đọc', 'info');
-  });
-
-  // Diagnostics & Live Distribution Drawer
-  const toggleDiagnostics = () => {
-    const drawer = document.getElementById('diagnostics-drawer');
-    const backdrop = document.getElementById('diagnostics-backdrop');
-    if (!drawer) return;
-    const isHidden = drawer.classList.contains('hidden');
-    if (isHidden) {
-      drawer.classList.remove('hidden');
-      backdrop?.classList.remove('hidden');
-      pollDiagnosticsHealth();
-    } else {
-      drawer.classList.add('hidden');
-      backdrop?.classList.add('hidden');
-    }
-  };
-
-  document.getElementById('btn-toggle-diagnostics')?.addEventListener('click', toggleDiagnostics);
-  document.getElementById('btn-close-diagnostics')?.addEventListener('click', () => {
-    document.getElementById('diagnostics-drawer')?.classList.add('hidden');
-    document.getElementById('diagnostics-backdrop')?.classList.add('hidden');
-  });
-  document.getElementById('diagnostics-backdrop')?.addEventListener('click', () => {
-    document.getElementById('diagnostics-drawer')?.classList.add('hidden');
-    document.getElementById('diagnostics-backdrop')?.classList.add('hidden');
-  });
-  document.getElementById('btn-clear-logs')?.addEventListener('click', () => {
-    const container = document.getElementById('logs-container');
-    if (container) container.innerHTML = '';
-  });
-
-  // Live Distribution Drawer Tab Switching
-  const tabNodes = document.getElementById('tab-drawer-nodes');
-  const tabTopology = document.getElementById('tab-drawer-topology');
-  const tabLogs = document.getElementById('tab-drawer-logs');
-  const viewNodes = document.getElementById('drawer-view-nodes');
-  const viewTopology = document.getElementById('drawer-view-topology');
-  const viewLogs = document.getElementById('drawer-view-logs');
-
-  const switchDrawerTab = (activeTab, activeView) => {
-    [tabNodes, tabTopology, tabLogs].forEach((tab) => {
-      tab?.classList.remove('border-amber-400', 'text-amber-400');
-      tab?.classList.add('border-transparent', 'text-[#9ca3af]');
-    });
-    [viewNodes, viewTopology, viewLogs].forEach((v) => v?.classList.add('hidden'));
-
-    activeTab?.classList.add('border-amber-400', 'text-amber-400');
-    activeTab?.classList.remove('border-transparent', 'text-[#9ca3af]');
-    activeView?.classList.remove('hidden');
-  };
-
-  tabNodes?.addEventListener('click', () => switchDrawerTab(tabNodes, viewNodes));
-  tabTopology?.addEventListener('click', () => switchDrawerTab(tabTopology, viewTopology));
-  tabLogs?.addEventListener('click', () => switchDrawerTab(tabLogs, viewLogs));
-
-  // Correlation-ID / Service Filter for Logs
-  document.getElementById('log-filter-corr')?.addEventListener('input', (e) => {
-    const val = (e.target.value || '').trim().toLowerCase();
-    const entries = document.querySelectorAll('#logs-container .log-entry');
-    entries.forEach((entry) => {
-      if (!val) {
-        entry.style.display = '';
-        return;
-      }
-      const text = entry.textContent.toLowerCase();
-      const corr = (entry.dataset.corr || '').toLowerCase();
-      entry.style.display = text.includes(val) || corr.includes(val) ? '' : 'none';
-    });
   });
 
   // Tab switching inside Passenger Auth
@@ -2254,8 +2038,7 @@ function bindEvents() {
   // Keyboard shortcut: Escape key closes drawers, modals, search suggestions and fullscreen
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      document.getElementById('diagnostics-drawer')?.classList.add('hidden');
-      document.getElementById('diagnostics-backdrop')?.classList.add('hidden');
+      closeLiveDistributionDrawer();
       document.getElementById('notification-popover')?.classList.add('hidden');
       document.getElementById('cancel-confirm-modal')?.classList.add('hidden');
       document.getElementById('topup-modal')?.classList.add('hidden');
@@ -2289,9 +2072,359 @@ function bindEvents() {
   });
 }
 
+// ============================================================================
+// Live Distribution Real-Time Monitor (Microservices Mesh, Saga, Wallet, Drivers)
+// ============================================================================
+
+function escapeHtmlSafe(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function pollSystemHealth() {
+  const keys = ['gateway', 'identity', 'driver', 'trip', 'matching', 'payment'];
+  try {
+    const res = await fetch(`${API_BASE}/system/health`, { signal: AbortSignal.timeout(2500) });
+    if (res.ok) {
+      const json = await res.json();
+      const map = json.data || {};
+      keys.forEach((k) => {
+        const el = document.getElementById(`health-dot-${k}`);
+        if (!el) return;
+        const ok = Boolean(map[k]);
+        el.className = ok
+          ? 'w-2 h-2 rounded-full bg-emerald-400 shrink-0'
+          : 'w-2 h-2 rounded-full bg-red-500 animate-pulse shrink-0';
+      });
+      return;
+    }
+  } catch (_) {}
+
+  keys.forEach((k) => {
+    const el = document.getElementById(`health-dot-${k}`);
+    if (el) el.className = 'w-2 h-2 rounded-full bg-red-500 animate-pulse shrink-0';
+  });
+}
+
+async function fetchDriversSnapshot() {
+  try {
+    const res = await fetch(`${API_BASE}/drivers/snapshot`, { signal: AbortSignal.timeout(2500) });
+    if (res.ok) {
+      const json = await res.json();
+      if (Array.isArray(json.data)) {
+        state.driversSnapshot = json.data;
+        return;
+      }
+    }
+  } catch (_) {}
+}
+
+function getStatusBadgeClasses(status) {
+  switch (status) {
+    case 'AVAILABLE':
+    case 'CONFIRMED':
+    case 'CAPTURED':
+    case 'COMPLETED':
+    case 'READY':
+    case 'IDLE':
+      return 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
+    case 'RESERVED':
+    case 'HELD':
+    case 'HOLD':
+    case 'PENDING_HOLD':
+    case 'REQUESTED':
+    case 'DRIVER_ASSIGNED':
+    case 'WAITING_DRIVER':
+    case 'BOOKING':
+      return 'bg-amber-500/15 text-amber-400 border-amber-500/30';
+    case 'BUSY':
+    case 'ACCEPTED':
+    case 'IN_PROGRESS':
+    case 'ON_TRIP':
+      return 'bg-sky-500/15 text-sky-400 border-sky-500/30';
+    case 'CANCELLED':
+    case 'HOLD_FAILED':
+    case 'REFUNDED':
+    case 'EXPIRED':
+      return 'bg-red-500/15 text-red-400 border-red-500/30';
+    default:
+      return 'bg-white/10 text-[#9ca3af] border-white/10';
+  }
+}
+
+function renderLiveDistributionState() {
+  const trip = state.activeTrip || state.driverActiveTrip;
+  const tripStatus = trip?.status || 'NONE';
+
+  // 1. Passenger live state
+  let passengerState = 'IDLE';
+  if (tripStatus === 'REQUESTED') passengerState = 'BOOKING';
+  else if (tripStatus === 'DRIVER_ASSIGNED' || tripStatus === 'CONFIRMED' || tripStatus === 'ACCEPTED') passengerState = 'WAITING_DRIVER';
+  else if (tripStatus === 'IN_PROGRESS') passengerState = 'ON_TRIP';
+  else if (tripStatus === 'COMPLETED') passengerState = 'COMPLETED';
+  else if (tripStatus === 'CANCELLED') passengerState = 'CANCELLED';
+
+  // 2. Payment live state (HOLD / CAPTURED / REFUNDED / HOLD_FAILED / READY)
+  const balance = Number(state.wallet?.balance || 0);
+  const heldBalance = Number(state.wallet?.held_balance || 0);
+  let paymentState = state.lastPaymentStatus || 'READY';
+  if (heldBalance > 0 && !['CAPTURED', 'REFUNDED', 'HOLD_FAILED'].includes(paymentState)) {
+    paymentState = 'HOLD';
+  } else if (tripStatus === 'NONE' && heldBalance === 0 && !['CAPTURED', 'REFUNDED', 'HOLD_FAILED'].includes(paymentState)) {
+    paymentState = 'READY';
+  }
+
+  // Header pill reflects the most important active state
+  const headerPill = document.getElementById('live-dist-header-pill');
+  const headerDot = document.getElementById('live-dist-header-dot');
+  const pillText = tripStatus !== 'NONE' ? tripStatus : (heldBalance > 0 ? 'HOLD' : 'IDLE');
+  if (headerPill) {
+    headerPill.textContent = pillText;
+    headerPill.className = `px-1.5 py-0.5 rounded border text-[10px] font-mono font-bold ${getStatusBadgeClasses(pillText)}`;
+  }
+  if (headerDot) {
+    headerDot.className = tripStatus !== 'NONE'
+      ? 'w-2 h-2 rounded-full bg-amber-400 animate-ping'
+      : 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
+  }
+
+  // 3 State Badges
+  const passBadge = document.getElementById('dist-passenger-state-badge');
+  const passName = document.getElementById('dist-passenger-name');
+  const tripBadge = document.getElementById('dist-trip-state-badge');
+  const tripIdShort = document.getElementById('dist-trip-id-short');
+  const payBadge = document.getElementById('dist-payment-state-badge');
+  const tripFare = document.getElementById('dist-trip-fare');
+
+  if (passBadge) {
+    passBadge.textContent = passengerState;
+    passBadge.className = `mt-1 inline-block px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${getStatusBadgeClasses(passengerState)}`;
+  }
+  if (passName) {
+    passName.textContent = state.user ? `${state.user.name || state.user.email} (${state.user.role})` : 'Chưa đăng nhập';
+  }
+  if (tripBadge) {
+    tripBadge.textContent = tripStatus;
+    tripBadge.className = `mt-1 inline-block px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${getStatusBadgeClasses(tripStatus)}`;
+  }
+  if (tripIdShort) {
+    tripIdShort.textContent = trip?.id ? `Trip #${String(trip.id).slice(0, 8)}` : 'Chưa có cuốc xe';
+  }
+  if (payBadge) {
+    payBadge.textContent = paymentState;
+    payBadge.className = `mt-1 inline-block px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${getStatusBadgeClasses(paymentState)}`;
+  }
+  if (tripFare) {
+    const fareVal = Number(trip?.estimated_fare || trip?.fare || 0);
+    tripFare.textContent = `Cước: ${fareVal.toLocaleString('vi-VN')} đ`;
+  }
+
+  // Wallet balance & held
+  const balEl = document.getElementById('dist-wallet-balance');
+  const heldEl = document.getElementById('dist-wallet-held');
+  if (balEl) balEl.textContent = `${balance.toLocaleString('vi-VN')} đ`;
+  if (heldEl) heldEl.textContent = `${heldBalance.toLocaleString('vi-VN')} đ`;
+
+  // 5-Step Saga Pipeline
+  const setStep = (id, mode, subText) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const styles = {
+      idle: 'p-1.5 rounded bg-[#18191d] border border-white/[0.08] text-[#9ca3af]',
+      active: 'p-1.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 animate-pulse',
+      done: 'p-1.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300',
+      failed: 'p-1.5 rounded bg-red-500/20 border border-red-500/40 text-red-300',
+    };
+    el.className = styles[mode] || styles.idle;
+    if (subText) {
+      const sub = el.querySelector('div:last-child');
+      if (sub) sub.textContent = subText;
+    }
+  };
+
+  const sagaSummary = document.getElementById('dist-saga-summary');
+  if (tripStatus === 'NONE') {
+    setStep('dist-saga-step-1', 'idle', 'REQUESTED');
+    setStep('dist-saga-step-2', 'idle', 'Haversine');
+    setStep('dist-saga-step-3', 'idle', 'HELD / CAS');
+    setStep('dist-saga-step-4', 'idle', 'HOLD');
+    setStep('dist-saga-step-5', 'idle', 'CONFIRMED');
+    if (sagaSummary) sagaSummary.textContent = 'Chờ khách ấn Đặt xe...';
+  } else if (tripStatus === 'REQUESTED') {
+    setStep('dist-saga-step-1', 'done', 'REQUESTED');
+    setStep('dist-saga-step-2', 'active', 'Matching...');
+    setStep('dist-saga-step-3', 'idle', 'HELD / CAS');
+    setStep('dist-saga-step-4', 'idle', 'HOLD');
+    setStep('dist-saga-step-5', 'idle', 'CONFIRMED');
+    if (sagaSummary) sagaSummary.textContent = 'Outbox → RabbitMQ → Matching :8004';
+  } else if (tripStatus === 'DRIVER_ASSIGNED') {
+    setStep('dist-saga-step-1', 'done', 'REQUESTED');
+    setStep('dist-saga-step-2', 'done', 'Matched');
+    setStep('dist-saga-step-3', 'done', 'HELD (CAS)');
+    setStep('dist-saga-step-4', 'active', 'Holding...');
+    setStep('dist-saga-step-5', 'idle', 'CONFIRMED');
+    if (sagaSummary) sagaSummary.textContent = 'Driver HELD → Payment đang tạm giữ ví';
+  } else if (['CONFIRMED', 'ACCEPTED', 'IN_PROGRESS'].includes(tripStatus)) {
+    setStep('dist-saga-step-1', 'done', 'REQUESTED');
+    setStep('dist-saga-step-2', 'done', 'Matched');
+    setStep('dist-saga-step-3', 'done', 'BUSY');
+    setStep('dist-saga-step-4', 'done', 'HOLD OK');
+    setStep('dist-saga-step-5', tripStatus === 'IN_PROGRESS' ? 'active' : 'done', tripStatus);
+    if (sagaSummary) sagaSummary.textContent = `Saga chốt ${tripStatus} · Tiền ví đang HOLD`;
+  } else if (tripStatus === 'COMPLETED') {
+    setStep('dist-saga-step-1', 'done', 'REQUESTED');
+    setStep('dist-saga-step-2', 'done', 'Matched');
+    setStep('dist-saga-step-3', 'done', 'AVAILABLE');
+    setStep('dist-saga-step-4', 'done', 'CAPTURED');
+    setStep('dist-saga-step-5', 'done', 'COMPLETED');
+    if (sagaSummary) sagaSummary.textContent = 'Hoàn tất: CAPTURE tiền thật · Tài xế AVAILABLE';
+  } else if (tripStatus === 'CANCELLED') {
+    setStep('dist-saga-step-1', 'done', 'REQUESTED');
+    setStep('dist-saga-step-2', 'done', 'Matched');
+    setStep('dist-saga-step-3', 'failed', 'RELEASED');
+    setStep('dist-saga-step-4', 'failed', paymentState);
+    setStep('dist-saga-step-5', 'failed', 'COMPENSATED');
+    if (sagaSummary) sagaSummary.textContent = 'Saga Bù trừ: Hoàn tiền + Mở khóa tài xế';
+  }
+
+  // Active trip route box
+  const routeBox = document.getElementById('dist-trip-route-box');
+  if (trip && tripStatus !== 'NONE') {
+    routeBox?.classList.remove('hidden');
+    const distEl = document.getElementById('dist-trip-distance');
+    const origEl = document.getElementById('dist-trip-origin');
+    const destEl = document.getElementById('dist-trip-destination');
+    const corrEl = document.getElementById('dist-trip-corr');
+    const distVal = trip.distance_km || calculateDistance(
+      trip.pickup_latitude || state.pickupCoords.lat,
+      trip.pickup_longitude || state.pickupCoords.lon,
+      trip.dropoff_latitude || state.dropoffCoords.lat,
+      trip.dropoff_longitude || state.dropoffCoords.lon
+    );
+    if (distEl) distEl.textContent = `${distVal} km (Haversine)`;
+    if (origEl) origEl.textContent = trip.pickup_address || trip.origin_address || state.pickupCoords.address;
+    if (destEl) destEl.textContent = trip.dropoff_address || trip.destination_address || state.dropoffCoords.address;
+    if (corrEl) corrEl.textContent = `X-Correlation-ID: ${state.lastCorrelationId || trip.correlation_id || '—'}`;
+  } else {
+    routeBox?.classList.add('hidden');
+  }
+
+  // 4. Real Drivers List & Counters from Driver Service (:8002 PostgreSQL 17)
+  const drivers = state.driversSnapshot || [];
+  let cAvail = 0;
+  let cRes = 0;
+  let cBusy = 0;
+  let cOff = 0;
+  drivers.forEach((d) => {
+    if (d.status === 'AVAILABLE') cAvail++;
+    else if (d.status === 'RESERVED') cRes++;
+    else if (d.status === 'BUSY') cBusy++;
+    else cOff++;
+  });
+
+  const elAvail = document.getElementById('dist-count-available');
+  const elRes = document.getElementById('dist-count-reserved');
+  const elBusy = document.getElementById('dist-count-busy');
+  const elOff = document.getElementById('dist-count-offline');
+  if (elAvail) elAvail.textContent = cAvail;
+  if (elRes) elRes.textContent = cRes;
+  if (elBusy) elBusy.textContent = cBusy;
+  if (elOff) elOff.textContent = cOff;
+
+  const listEl = document.getElementById('dist-drivers-list');
+  if (listEl) {
+    if (drivers.length === 0) {
+      listEl.innerHTML = `
+        <div class="p-3 text-center text-[11px] text-[#9ca3af] bg-[#121316] rounded-lg border border-white/[0.05]">
+          Chưa có tài xế nào đăng ký trong <span class="font-mono text-emerald-400">driver_db</span>. Hãy đăng nhập Cổng Tài Xế và bật <span class="font-mono text-emerald-400">AVAILABLE</span>.
+        </div>`;
+    } else {
+      listEl.innerHTML = drivers.map((d, i) => {
+        const stClass = getStatusBadgeClasses(d.status);
+        const resBadge = d.reservation_state
+          ? `<span class="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border ${getStatusBadgeClasses(d.reservation_state)}">RES: ${escapeHtmlSafe(d.reservation_state)}</span>`
+          : '';
+        const tripTag = d.active_trip_id
+          ? `<span class="text-[9px] font-mono text-amber-300">Trip #${escapeHtmlSafe(String(d.active_trip_id).slice(0, 8))}</span>`
+          : '<span class="text-[9px] font-mono text-[#6b7280]">Chưa gán chuyến</span>';
+        const latStr = d.latitude != null ? Number(d.latitude).toFixed(4) : '--';
+        const lonStr = d.longitude != null ? Number(d.longitude).toFixed(4) : '--';
+        return `
+          <div class="bg-[#121316] p-2.5 rounded-lg border border-white/[0.06] space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center space-x-2 min-w-0">
+                <div class="w-7 h-7 rounded-full bg-white/[0.06] text-[#f3f4f6] flex items-center justify-center font-mono font-bold text-[11px] shrink-0">D${i + 1}</div>
+                <div class="min-w-0">
+                  <div class="font-bold text-[#f3f4f6] truncate">${escapeHtmlSafe(d.name || 'Tài xế DS03')}</div>
+                  <div class="text-[10px] text-[#9ca3af] truncate">${escapeHtmlSafe(d.vehicle_model || 'Sedan')} • <span class="font-mono text-white">${escapeHtmlSafe(d.vehicle_plate || '---')}</span></div>
+                </div>
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <span class="px-1.5 py-0.5 rounded text-[9px] font-mono bg-purple-500/15 text-purple-300 border border-purple-500/30" title="CAS Optimistic Lock Version">v${escapeHtmlSafe(d.version ?? 1)}</span>
+                ${resBadge}
+                <span class="px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${stClass}">${escapeHtmlSafe(d.status)}</span>
+              </div>
+            </div>
+            <div class="flex items-center justify-between text-[10px] text-[#9ca3af] pt-1 border-t border-white/[0.04]">
+              <span class="font-mono">GPS: ${latStr}, ${lonStr}</span>
+              ${tripTag}
+            </div>
+          </div>`;
+      }).join('');
+    }
+  }
+
+  const syncEl = document.getElementById('dist-last-sync');
+  if (syncEl) syncEl.textContent = new Date().toLocaleTimeString('vi-VN');
+}
+
+async function refreshLiveDistribution() {
+  await Promise.allSettled([
+    pollSystemHealth(),
+    fetchDriversSnapshot(),
+  ]);
+  renderLiveDistributionState();
+}
+
+function openLiveDistributionDrawer() {
+  document.getElementById('diagnostics-drawer')?.classList.remove('hidden');
+  document.getElementById('diagnostics-backdrop')?.classList.remove('hidden');
+  refreshLiveDistribution();
+  if (state.liveDistInterval) clearInterval(state.liveDistInterval);
+  state.liveDistInterval = setInterval(refreshLiveDistribution, 2000);
+}
+
+function closeLiveDistributionDrawer() {
+  document.getElementById('diagnostics-drawer')?.classList.add('hidden');
+  document.getElementById('diagnostics-backdrop')?.classList.add('hidden');
+  if (state.liveDistInterval) {
+    clearInterval(state.liveDistInterval);
+    state.liveDistInterval = null;
+  }
+}
+
+function bindLiveDistributionEvents() {
+  document.getElementById('btn-toggle-diagnostics')?.addEventListener('click', () => {
+    const drawer = document.getElementById('diagnostics-drawer');
+    if (drawer?.classList.contains('hidden')) {
+      openLiveDistributionDrawer();
+    } else {
+      closeLiveDistributionDrawer();
+    }
+  });
+  document.getElementById('btn-close-diagnostics')?.addEventListener('click', closeLiveDistributionDrawer);
+  document.getElementById('diagnostics-backdrop')?.addEventListener('click', closeLiveDistributionDrawer);
+  document.getElementById('btn-refresh-distribution')?.addEventListener('click', refreshLiveDistribution);
+}
+
 // Bootstrap Application
 document.addEventListener('DOMContentLoaded', () => {
   bindEvents();
+  bindLiveDistributionEvents();
   restoreSession();
-  setInterval(pollDiagnosticsHealth, 15000);
+  refreshLiveDistribution();
+  setInterval(refreshLiveDistribution, 10000);
 });
